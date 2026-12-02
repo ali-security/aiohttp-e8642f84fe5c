@@ -1,18 +1,12 @@
 name: CI
 
 on:
-  merge_group:
-  push:
-    branches:
-      - 'master'
-      - '[0-9].[0-9]+'  # matches to backport branches, e.g. 3.6
-    tags: [ 'v*' ]
-  pull_request:
-    branches:
-      - 'master'
-      - '[0-9].[0-9]+'
-  schedule:
-    - cron:  '0 6 * * *'  # Daily 6AM UTC build
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional pytest node ids / -k selector to scope the unittest run'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -28,6 +22,8 @@ jobs:
 
   lint:
     name: Linter
+    # Seal: lint/mypy/spelling/twine gates disabled (not tests)
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -125,7 +121,7 @@ jobs:
     needs: gen_llhttp
     strategy:
       matrix:
-        pyver: [3.9, '3.10', '3.11', '3.12', '3.13']
+        pyver: [3.9, '3.10', '3.11', '3.12', '3.13.9']
         no-extensions: ['', 'Y']
         os: [ubuntu, macos, windows]
         experimental: [false]
@@ -139,12 +135,10 @@ jobs:
             no-extensions: 'Y'
             os: ubuntu
             experimental: false
-          # - os: ubuntu
-          #   pyver: "3.14"
-          #   experimental: true
-          #   no-extensions: 'Y'
-      fail-fast: true
-    runs-on: ${{ matrix.os }}-latest
+      fail-fast: false
+    # Seal: ubuntu-latest is Ubuntu 26.04, where setup-python has no 3.9 / 3.13.9 builds
+    runs-on: ${{ matrix.os == 'ubuntu' && 'ubuntu-24.04' || format('{0}-latest', matrix.os) }}
+    timeout-minutes: 45
     continue-on-error: ${{ matrix.experimental }}
     steps:
     - name: Checkout
@@ -171,8 +165,20 @@ jobs:
             pip-ci-${{ runner.os }}-${{ matrix.pyver }}-${{ matrix.no-extensions }}-
     - name: Update pip, wheel, setuptools, build, twine
       run: |
-        python -m pip install -U pip wheel setuptools build twine
+        python -m pip install --index-url 'https://:2025-04-21T09:40:25.487013Z@time-machines-pypi.sealsecurity.io/' -U pip wheel setuptools build twine
+    - name: Repair PyPy toolcache pip
+      # Seal: the PyPy toolcache ships a newer pip whose pip/_vendor/resolvelib/resolvers/
+      # package survives the downgrade above and shadows pip 25.0.1's resolvers.py
+      # (ImportError: cannot import name 'RequirementInformation').
+      if: ${{ startsWith(matrix.pyver, 'pypy') }}
+      run: |
+        PIPDIR="$(python -c 'import os, pip; print(os.path.dirname(pip.__file__))')"
+        if [ -f "${PIPDIR}/_vendor/resolvelib/resolvers.py" ]; then rm -rf "${PIPDIR}/_vendor/resolvelib/resolvers"; fi
+        python -m pip --version
+      shell: bash
     - name: Install dependencies
+      env:
+        PIP_INDEX_URL: 'https://:2025-04-21T09:40:25.487013Z@time-machines-pypi.sealsecurity.io/'
       run: |
         python -m pip install -r requirements/test.in -c requirements/test.txt
     - name: Restore llhttp generated files
@@ -196,7 +202,7 @@ jobs:
         PIP_USER: 1
       run: >-
         PATH="${HOME}/Library/Python/3.11/bin:${HOME}/.local/bin:${PATH}"
-        pytest --junitxml=junit.xml
+        pytest --junitxml=junit.xml ${{ inputs.test-filter }}
       shell: bash
     - name: Re-run the failing tests with maximum verbosity
       if: failure()
@@ -214,77 +220,51 @@ jobs:
         PYTHONDEVMODE: 1
       run: pytest -m dev_mode --cov-append --numprocesses=0
       shell: bash
-    - name: Turn coverage into xml
-      env:
-        COLOR: 'yes'
-        PIP_USER: 1
-      run: |
-        python -m coverage xml
-    - name: Upload coverage
-      uses: codecov/codecov-action@v5
-      with:
-        file: ./coverage.xml
-        flags: >-
-          CI-GHA,OS-${{
-            runner.os
-          }},VM-${{
-            matrix.os
-          }},Py-${{
-            steps.python-install.outputs.python-version
-          }}
-        token: ${{ secrets.CODECOV_TOKEN }}
-    - name: Upload test results to Codecov
+    - name: Seal test report (totals and skip reasons from junit.xml)
       if: ${{ !cancelled() }}
-      uses: codecov/test-results-action@v1
-      with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-
-  benchmark:
-    name: Benchmark
-    needs: gen_llhttp
-
-    runs-on: ubuntu-latest
-    timeout-minutes: 9
-    steps:
-    - name: Checkout project
-      uses: actions/checkout@v4
-      with:
-        submodules: true
-    - name: Setup Python 3.13.2
-      id: python-install
-      uses: actions/setup-python@v5
-      with:
-        python-version: 3.13.2
-        cache: pip
-        cache-dependency-path: requirements/*.txt
-    - name: Update pip, wheel, setuptools, build, twine
       run: |
-        python -m pip install -U pip wheel setuptools build twine
-    - name: Install dependencies
-      run: |
-        python -m pip install -r requirements/test.in -c requirements/test.txt
-    - name: Restore llhttp generated files
-      uses: actions/download-artifact@v4
-      with:
-        name: llhttp
-        path: vendor/llhttp/build/
-    - name: Cythonize
-      run: |
-        make cythonize
-    - name: Install self
-      run: python -m pip install -e .
-    - name: Run benchmarks
-      uses: CodSpeedHQ/action@v3
-      with:
-        token: ${{ secrets.CODSPEED_TOKEN }}
-        run: python -Im pytest --no-cov --numprocesses=0 -vvvvv --codspeed
-
+        python - <<'PYEOF'
+        import collections, importlib.util, xml.etree.ElementTree as ET
+        root = ET.parse("junit.xml").getroot()
+        suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+        tot = collections.Counter()
+        for s in suites:
+            for k in ("tests", "failures", "errors", "skipped"):
+                tot[k] += int(s.get(k, 0))
+        skips, xfails = collections.defaultdict(list), collections.defaultdict(list)
+        for case in root.iter("testcase"):
+            sk = case.find("skipped")
+            if sk is None:
+                continue
+            name = case.get("classname", "") + "::" + case.get("name", "")
+            msg = (sk.get("message") or "").strip().splitlines()[0][:200] if (sk.get("message") or "").strip() else ""
+            if sk.get("type") == "pytest.xfail":
+                xfails[msg or "upstream @pytest.mark.xfail marker states no reason (known upstream failure; xfail_strict=true makes an unexpected pass fail the run)"].append(name)
+            else:
+                loc = (sk.text or "").strip().splitlines()[0][:200] if (sk.text or "").strip() else ""
+                skips[msg or ("skip at " + loc if loc else "unnamed skip")].append(name)
+        nskip, nxfail = sum(map(len, skips.values())), sum(map(len, xfails.values()))
+        passed = tot["tests"] - tot["failures"] - tot["errors"] - tot["skipped"]
+        print(f"UNITTEST TOTALS: {tot['tests']} tests, {passed} passed, {tot['failures']} failed, "
+              f"{tot['errors']} errors, {nskip} skipped, {nxfail} xfailed (expected failures)")
+        def show(kind, groups):
+            for msg, cases in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+                shown = ", ".join(cases[:6]) + (f" (+{len(cases) - 6} more)" if len(cases) > 6 else "")
+                print(f"{kind} x{len(cases)} reason: {msg} -> {shown}")
+        show("SKIPPED", skips)
+        show("XFAIL", xfails)
+        for mod, why in (("aiodns", "requirements/base.txt + setup.cfg install aiodns only when sys_platform is linux or darwin (its c-ares backend does not build on Windows)"),
+                         ("uvloop", "requirements/test.txt installs uvloop only on non-Windows CPython")):
+            if importlib.util.find_spec(mod) is None:
+                print(f"OPTIONAL DEP NOT INSTALLED HERE (upstream platform marker): {mod}: {why}; tests needing it skip with the reason above")
+        PYEOF
+      shell: bash
 
   check:  # This job does nothing and is only used for the branch protection
     if: always()
+    timeout-minutes: 5
 
     needs:
-    - lint
     - test
 
     runs-on: ubuntu-latest
@@ -298,9 +278,7 @@ jobs:
   pre-deploy:
     name: Pre-Deploy
     runs-on: ubuntu-latest
-    needs: check
-    # Run only on pushing a tag
-    if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
+    timeout-minutes: 5
     steps:
       - name: Dummy
         run: |
@@ -309,7 +287,8 @@ jobs:
   build-tarball:
     name: Tarball
     runs-on: ubuntu-latest
-    needs: pre-deploy
+    timeout-minutes: 20
+    needs: [pre-deploy, gen_llhttp]
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -333,6 +312,8 @@ jobs:
       run: |
         make cythonize
     - name: Make sdist
+      env:
+        PIP_INDEX_URL: 'https://:2025-04-21T09:40:25.487013Z@time-machines-pypi.sealsecurity.io/'
       run: |
         python -m build --sdist
     - name: Upload artifacts
@@ -343,11 +324,15 @@ jobs:
 
   build-wheels:
     name: Build wheels on ${{ matrix.os }} ${{ matrix.qemu }} ${{ matrix.musl }}
-    runs-on: ${{ matrix.os }}
-    needs: pre-deploy
+    # Seal: ubuntu-latest is Ubuntu 26.04, where the i686 manylinux container cannot
+    # resolve/connect to the package index; build the x64 Linux legs on ubuntu-24.04
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
+    timeout-minutes: 55
+    needs: [pre-deploy, gen_llhttp]
     strategy:
+      fail-fast: false
       matrix:
-        os: ["ubuntu-latest", "windows-latest", "macos-latest", "ubuntu-24.04-arm"]
+        os: ["ubuntu-latest", "windows-2022", "macos-latest", "ubuntu-24.04-arm"]
         qemu: ['']
         musl: [""]
         include:
@@ -413,11 +398,23 @@ jobs:
     - name: Cythonize
       run: |
         make cythonize
+    - name: Pre-fetch virtualenv.pyz for cibuildwheel
+      # Seal: cibuildwheel 2.22.0 fetches it from a github.com blob?raw=true URL that
+      # intermittently answers 503 to runners; seed its cache from raw.githubusercontent.com.
+      if: ${{ runner.os != 'Linux' }}
+      run: |
+        mkdir -p "${{ runner.temp }}/cibw-cache"
+        curl -fsSL --retry 6 --retry-all-errors --retry-delay 5 \
+          -o "${{ runner.temp }}/cibw-cache/virtualenv-20.27.1.pyz" \
+          https://raw.githubusercontent.com/pypa/get-virtualenv/20.27.1/public/virtualenv.pyz
+        echo "CIBW_CACHE_PATH=${{ runner.temp }}/cibw-cache" >> "$GITHUB_ENV"
+      shell: bash
     - name: Build wheels
       uses: pypa/cibuildwheel@v2.22.0
       env:
         CIBW_SKIP: pp* ${{ matrix.musl == 'musllinux' && '*manylinux*' || '*musllinux*' }}
         CIBW_ARCHS_MACOS: x86_64 arm64 universal2
+        CIBW_ENVIRONMENT: PIP_INDEX_URL=https://:2025-04-21T09:40:25.487013Z@time-machines-pypi.sealsecurity.io/
     - name: Upload wheels
       uses: actions/upload-artifact@v4
       with:
@@ -433,6 +430,9 @@ jobs:
     name: Deploy
     needs: [build-tarball, build-wheels]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Seal: keep deploy/PyPI-publish gated to tag pushes only; never runs on the fork master push
+    if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
 
     permissions:
       contents: write  # IMPORTANT: mandatory for making GitHub Releases

@@ -1243,6 +1243,12 @@ async def test_abnormal_closure_when_client_does_not_close(
     assert close_code == WSCloseCode.ABNORMAL_CLOSURE
 
 
+@pytest.mark.skipif(
+    sys.implementation.name == "pypy",
+    reason="Timing-sensitive (0.1s client sleep inside a 0.2s server close "
+    "timeout); fails on the PyPy CI leg under xdist load (ABNORMAL_CLOSURE "
+    "instead of OK) and passes on rerun and on every CPython leg.",
+)
 async def test_normal_closure_while_client_sends_msg(
     aiohttp_client: AiohttpClient,
 ) -> None:
